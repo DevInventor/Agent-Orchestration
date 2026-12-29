@@ -1,141 +1,144 @@
 # Agent-Orchestration
 
-A multi-agent **feature-shipping pipeline** for [Claude Code](https://claude.com/claude-code).
-Run `/ship <feature>` and a team of subagents plans the work, stops for your approval,
-then builds, tests (with a bounded fix loop), and reviews it — across **one service or
-many at once** — coordinating through a shared `./pipeline` bus with a live local dashboard.
+**A team of AI agents that ships your feature end to end, and a live dashboard to watch it happen.**
 
-```
-/ship "add an isEven() helper to svcA and an isOdd() helper to svcB"
-        │
-        ▼
-   PLANNER ──▶ service-grouped plan ──▶ ⏸ FINALIZE GATE (you approve) ──▶ …
-        │
-        ├─ svcA:  CODER ─▶ TESTER ⇄ (fix loop ≤5) ─▶ REVIEWER ─┐
-        ├─ svcB:  CODER ─▶ TESTER ⇄ (fix loop ≤5) ─▶ REVIEWER ─┤─▶ QA ─▶ done
-        │         (each service has its OWN fix budget; run in parallel batches)
-        └────────────── shared bus: ./pipeline  +  live dashboard ──────────────┘
-```
+A plugin for [Claude Code](https://claude.com/claude-code). You type `/ship <feature>`. A planner
+writes the plan and waits for your approval, then a coder, a tester and a reviewer build it, in one
+repository or several at once.
 
-- **Plan first, then approve.** Nothing is coded until you reply `finalize` — you can edit scope at the gate.
-- **One service or many.** A single-service feature runs the classic linear flow. A feature spanning several services fans out **phase-batched in parallel**, each service with its own fix-loop budget of 5 and its own dashboard row.
-- **Bring your own repos.** An optional `agent-orchestration.config.json` registry maps service names to their local repo paths and test commands.
-- **Watch it live.** A zero-dependency dashboard streams plan → code → test → review as it happens. Finished teams move to a Done tab, and you can hide any team from the hall and the office until its next run. The tab title counts the teams waiting on you, a dot marks what changed while you were away, an approval card shows the plan it is asking about, and the bell turns on browser notifications for gates, quiet teams and finished runs. The **Office** view draws the same teams as a building: each team plans at the orchestrator's table in its cabin and walks back to its desks once you finalize, and you can pick anyone up and watch them walk home.
-- **Spends tokens where they buy something.** `/ship` asks you once before starting in a chat that is already large, each coder takes at most two tasks with a fresh context, and each agent runs on the model its job needs (Opus to plan, build and review; Sonnet to test and operate). A usage limit shows on the dashboard as a pause, and Claude Code resumes the run at the reset.
-- **Holds code to one set of design rules.** A language-agnostic rulebook
-  (`skills/design-rules`) - one-way layers, wire types apart from storage, one error
-  family, explicit wiring, size limits, a test per use case - is what the planner designs
-  to, the coder self-checks against before hand-off, and the reviewer cites by id, each
-  with a fix recipe. A repo's own rules win where it has them. Any developer can use it
-  outside the pipeline as `/agent-orchestration:design-rules`.
-- **Tests read like the use cases they prove.** Acceptance criteria and test scenarios
-  are written in Gherkin - Given / When / Then in plain domain words, the Cucumber format -
-  so whoever asked for the feature can review them without reading code
-  (`skills/test-scenarios`). Repos that run Cucumber or playwright-bdd get `.feature`
-  files; the rest keep the same wording in their own framework, including Playwright's
-  `test.step`.
-- **Cleans up after itself.** Each run starts by removing the worktrees of finished workstreams whose branch is merged or pushed. It only touches clean trees and never deletes a branch.
+![The hall: five teams at work, one waiting for its plan to be approved](docs/images/hall.png)
 
-## Requirements
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Dashboard tour](#dashboard-tour) ·
+[Configuration](#configuration) · [Learn more](#learn-more)
 
-- **Claude Code** with plugin support.
-- **Node.js** 18+ (for the dashboard server — Node stdlib only, no npm install).
-- **Python 3.8+** on PATH as either `python3` or `python` (the pipeline bus CLI).
-  - **No shim needed on native Windows.** The entry skills resolve the interpreter by
-    running it and hand the result down, so the Microsoft Store `python3` alias stub —
-    which is on PATH and only fails when invoked — is detected and skipped:
-    ```bash
-    PY=$(python3 -c 'import sys;print(sys.executable)' 2>/dev/null || command -v python)
-    ```
+## Quickstart
 
-## Install
+You need Claude Code, Git, [Node.js](https://nodejs.org) 18+ and Python 3.8+. There is nothing to
+`npm install` or `pip install`.
+
+**1. Install the plugin**, then restart Claude Code:
 
 ```
 /plugin marketplace add DevInventor/Agent-Orchestration
 /plugin install agent-orchestration
 ```
 
-…or non-interactively:
-
-```bash
-claude plugin marketplace add DevInventor/Agent-Orchestration
-claude plugin install agent-orchestration@agent-orchestration-marketplace
-```
-
-Replace `DevInventor` with the GitHub owner/repo you published to. Restart Claude Code to
-activate the `/ship` command, the agents, and the skills.
-
-## Quickstart
-
-**Single service** — run `/ship` from the repo you're changing:
+**2. Ship something:**
 
 ```
 /ship "add a /health endpoint that returns 200 and the build SHA"
 ```
 
-**Multiple services** — run `/ship` from the parent directory that contains your service
-repos (your "repos root"):
+**3. Approve the plan.** Read it in the chat or on the dashboard, ask for changes if you want them, then
+reply `finalize` in the chat. No code is written before that.
 
+| You have | Run | From |
+|---|---|---|
+| An idea for one repository | `/ship "<feature>"` | that repository |
+| A feature across several repositories | `/ship "<feature>"` | the folder that contains them |
+| A written spec | `/ship-from-spec ./docs/my-spec.md` | either |
+
+The dashboard starts with your first run. Claude prints its address, normally
+**http://localhost:4600**.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S["/ship"] --> P[Planner]
+    P --> G{{"You approve"}}
+    G --> C[Coder]
+    C --> T[Tester]
+    T -- "fails: up to 5 fix rounds" --> C
+    T -- passes --> R[Reviewer]
+    R -- "blocking finding" --> C
+    R --> Q[QA gate]
+    Q --> D(["You merge and deploy"])
 ```
-/ship "add request-id propagation across the api and worker services"
-```
 
-**Already have a spec?** Skip the authoring step and point the pipeline straight at
-your spec doc:
+| Agent | What it does | Can edit | Model |
+|---|---|---|---|
+| **Planner** | Turns the feature into tasks, acceptance criteria and a time estimate | Nothing | Opus |
+| **Coder** | Builds the tasks, at most two per fresh context, and fixes what comes back | Code | Opus |
+| **Tester** | Writes and runs scenarios from the acceptance criteria | Tests | Sonnet |
+| **Reviewer** | Checks the change against the plan and the design rules | Nothing | Opus |
+| **Operator** | Deploys, restarts or diagnoses, only when the plan calls for it | Nothing | Sonnet |
 
-```
-/ship-from-spec ./docs/my-feature-spec.md
-```
+Your Claude Code session is the **orchestrator**: it moves the work between agents and stops when it
+needs you. With several services, the independent ones run in parallel, dependent ones wait their turn,
+and each has its own budget of 5 fix rounds.
 
-`ship` writes the spec from your one-line feature request; `ship-from-spec` consumes
-a spec doc you already have. Everything after the spec (plan → build → test → review →
-QA) is identical — both share `docs/orchestration-runbook.md`.
+**What keeps it honest**
 
-In both cases the planner presents a plan and **waits** — reply `finalize` to start.
-Watch progress at **http://localhost:4600**:
+- **You hold the gates.** Nothing is built before you approve the plan, and merging and deploying stay yours.
+- **Tests you can read.** Criteria and scenarios are written as Given / When / Then in plain words.
+- **One set of design rules.** The planner designs to them, the coder checks against them, and the
+  reviewer cites them by id. Your repository's own rules win.
+- **QA is a check, not an opinion.** Unfinished tasks, failing tests or blocking findings stop the run.
+- **Teams stay apart.** Parallel features work in separate Git worktrees, and finished ones are cleaned
+  up only when they are clean and already merged or pushed.
+
+## Dashboard tour
+
+It runs on your machine only and has a light and a dark theme.
+
+### Hall: every team at a glance
+
+The screenshot at the top of this page. Each card shows who is working, when the work should finish,
+and whether it needs you. Tabs split teams into *Active*, *Ready to deploy*, *Completed* and *Hidden*,
+and the **Alerts** button turns on browser notifications.
+
+The two moments that need you are easy to spot:
+
+| Approve the plan | Take the finished work live |
+|:---:|:---:|
+| <img src="docs/images/gate.png" width="400" alt="A plan waiting for approval, with its tasks by service and the Finalize, In place and Reject buttons"> | <img src="docs/images/ready.png" width="400" alt="Finished work with the steps left for you and a Mark completed button"> |
+| The approach, the tasks and the finish time in one place. Reply `finalize` in the chat to start the build. | QA is green. The card lists what is left for you; mark it completed once it is live. |
+
+### Office: the same teams, as a building
+
+Teams plan at the orchestrator's table, then walk to their own desks once you approve. A raised hand
+means a team is waiting on you, and a red rug means it is blocked. You can pick anyone up and watch
+them walk back.
+
+![The office: team desks, the orchestrator's cabin, a server room and a cafeteria](docs/images/office.png)
+
+### Board: one run in detail
+
+Click a team to open its board: agent messages on the left, tasks by service and stage in the middle,
+and the selected task's estimate, timing and acceptance criteria on the right.
+
+![The board: a run in its test phase, with one failing test on its second fix round](docs/images/board.png)
+
+### Estimates: how long it really takes
+
+Every plan comes with a finish time, and finished runs make the next estimate better. Over the 56 real
+runs scored below, estimates learned from history were typically off by **×1.44**, against **×3.62**
+for the fixed rules. Time spent waiting on you is never counted as work.
+
+![The estimates page: fixed rules, calibrated estimate and actual work for each finished run](docs/images/estimates.png)
+
+<sub>The teams in the hall, office and board screenshots are sample data. The estimates page shows real
+measurements with the run names changed.</sub>
+
+### Try it without shipping anything
+
+Clone this repository and load the sample teams:
 
 ```bash
-node "$(claude plugin root agent-orchestration)/ui/server.js" --pipeline ./pipeline
+python scripts/demo_estate.py          # add the sample teams
+node ui/server.js                      # open the address it prints
+python scripts/demo_estate.py --down   # remove them
 ```
 
-A multi-service run renders a **service-swimlane hero** — one lane per service grouped
-into dependency waves (from `plan.json`, which `server.js` now forwards) — while a
-single-service run keeps the classic assembly-line view.
+## Configuration
 
-## Estimated time to complete
+Optional. Without it, services are discovered for you. To name them yourself, put an
+`agent-orchestration.config.json` in the folder that contains your repositories:
 
-Every run carries an estimate from the moment its plan exists (ADR-0006):
-
-- The **planner** gives each task a size (S/M/L), a complexity (low/medium/high) and its
-  own minutes inside the band those two allow. It does this once, while writing the plan;
-  the rules are in `skills/estimation-rules`.
-- **`pipe.py`** does everything after that at no token cost: it sorts elapsed time into
-  work, waiting on you, and paused; it costs parallel services by their longest dependency
-  chain; and it recomputes what is left on every bus write.
-- `pipe.py eta` prints work left, an **expected** time and a **likely by** time on your
-  local clock. The orchestrator quotes it at the plan gate.
-- **Estimates calibrate themselves** (ADR-0007). Once two runs have finished, `pipe.py`
-  backtests what they took against what the rules said and, if history predicts better,
-  prices each new run from it, per phase and per task size. Actuals are work only: time
-  waiting on you and time paused never count. `pipe.py calibration` prints the factors,
-  and the dashboard's **Estimates** page (`/estimates`, linked from the hall and each
-  board) shows estimate against actual for every run.
-
-A green `qa-check` marks the run **work completed** and lists the steps left for you
-(merge, deploy, verify, close). Once it is deployed, press the hall's one button or run
-`pipe.py complete` to mark the workstream **completed**. Replace the default steps for a
-project with a `humanSteps` list in its config.
-
-## Configuring your services (optional)
-
-Drop a **`agent-orchestration.config.json`** at your repos root to declare the services you work
-with and where their repos live locally. It's a registry: list everything once, and each
-`/ship` picks the subset a feature touches. Without it, Agent-Orchestration discovers services by
-indexing — the config is purely optional.
-
-```jsonc
+```json
 {
-  "$schema": "https://raw.githubusercontent.com/DevInventor/Agent-Orchestration/main/agent-orchestration.schema.json",
+  "$schema": "https://raw.githubusercontent.com/DevInventor/Agent-Orchestration/master/agent-orchestration.schema.json",
   "reposRoot": ".",
   "services": [
     { "name": "api", "path": "services/api", "test": "npm test", "build": "npm run build" },
@@ -144,62 +147,37 @@ indexing — the config is purely optional.
 }
 ```
 
-| field | required | meaning |
-|---|---|---|
-| `name` | ✓ | unique id used on the bus and in plans |
-| `path` | | local dir of the repo (relative to `reposRoot`, or absolute). Defaults to `name` |
-| `test` | | shell command to run the service's tests, in its dir |
-| `build` | | shell command to build the service |
-| `dependsOnServices` | | services that must finish first (dependency waves) |
+| Service field | Meaning |
+|---|---|
+| `name` | Required. A unique name for the service |
+| `path` | Where the repository is, relative to `reposRoot` or absolute. Defaults to `name` |
+| `test`, `build` | Commands to run inside that folder |
+| `dependsOnServices` | Services that must finish first |
 
-Validate it any time:
+Add a top-level `humanSteps` list to replace the default merge, deploy and verify steps. Every field is
+in the [schema](agent-orchestration.schema.json).
 
-```bash
-python3 "$(claude plugin root agent-orchestration)/scripts/pipe.py" config
-```
+**Works better with:** the `superpowers` and `ponytail` plugins and the `codebase-memory` MCP server.
+Agents use them when installed and carry on without them.
 
-See [`agent-orchestration.config.example.json`](agent-orchestration.config.example.json) and the
-[JSON Schema](agent-orchestration.schema.json) (wire up the `$schema` line for editor autocomplete).
+## Good to know
 
-## How it works
+- **Where runs live.** Each run's state is a folder of plain files in `~/.agent-orchestration/pipelines`,
+  outside your repositories. Set `AGENT_ORCHESTRATION_HOME` to move it.
+- **Usage limits.** A limit pauses a run, and the dashboard shows it as paused.
+- **Long chats cost more.** `/ship` asks once before starting in a chat that is already large. A fresh
+  chat is cheaper.
+- **Windows.** Works natively. The Microsoft Store `python3` stub is detected and skipped.
 
-| Agent | Role | Repo access |
-|---|---|---|
-| **planner** | Indexes the code, turns the feature into a service-grouped plan + task board | read-only |
-| **coder** | Implements the plan; fixes failures routed back to it | read/write |
-| **tester** | Authors + runs scenarios, reports pass/fail | read/write (tests only) |
-| **reviewer** | Judges the diff against the plan, returns findings | read-only |
+## Learn more
 
-The **orchestrator** conducts from the top level: it seeds the bus, runs the plan +
-finalize gate, then delegates.
-
-- **Single service:** classic `plan → implement → test (fix loop ≤5) → review → QA → done`.
-- **Multiple services (phase-batched):** the orchestrator spawns **all coders in one
-  batch → awaits → all testers → awaits → re-spawns only the services still failing**,
-  then a reviewer batch, then a macro QA gate. Each service keeps its **own** fix-loop
-  counter (5 each), drops out the moment it's green, and `dependsOnServices` gates which
-  services enter each wave. See `skills/ship` for the full contract.
-
-### The pipeline bus
-
-All agents coordinate only through files under `./pipeline` (managed atomically by
-`scripts/pipe.py`). A multi-service run namespaces per-service artifacts under
-`pipeline/services/<name>/`; the shared `run.json`, `tasks.json`, and `messages.jsonl`
-drive the dashboard. `pipeline/` is git-ignored — it's run state, not source.
-
-## Publishing your own copy
-
-This repo is ready to publish as a Claude Code plugin marketplace. To host your own:
-
-```bash
-git init && git add -A && git commit -m "Agent-Orchestration plugin"
-git remote add origin git@github.com:DevInventor/Agent-Orchestration.git
-git push -u origin main
-```
-
-Then anyone can `claude plugin marketplace add DevInventor/Agent-Orchestration`. Before publishing,
-replace `DevInventor` in this README and in `agent-orchestration.schema.json` / the example config, and
-set your details in `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`.
+| Read | For |
+|---|---|
+| [Orchestration runbook](docs/orchestration-runbook.md) | The full process, phase by phase |
+| [Glossary](CONTEXT.md) | What run, wave, gate and the other terms mean |
+| [Design rules](skills/design-rules/SKILL.md) | The code rules, also usable alone as `/agent-orchestration:design-rules` |
+| [Test scenarios](skills/test-scenarios/SKILL.md) | How criteria and tests are written |
+| [Decision records](docs/adr) | Why it is built this way |
 
 ## License
 
